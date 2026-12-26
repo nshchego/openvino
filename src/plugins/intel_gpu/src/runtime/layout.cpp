@@ -133,8 +133,11 @@ std::vector<tensor::value_type> layout::get_padded_dims() const {
     OPENVINO_ASSERT(!is_dynamic() || has_upper_bound(), "[GPU] get_tensor() is called for dynamic shape without upper bound");
     const bool use_upper_bound = is_dynamic();
     const size_t shape_rank = size.size();
-    const auto rank = std::max(format.dimension(), shape_rank);
-    const auto default_fmt = format::get_default_format(rank, format::is_weights_format(format), format::is_grouped(format));
+    // One traits lookup instead of three (dimension(), is_weights_format(), is_grouped())
+    const auto& fmt_traits = format.traits();
+    const bool is_weights = format == format::custom || fmt_traits.internal_order.find_first_of("oi") != std::string::npos;
+    const auto rank = std::max(fmt_traits.order.size(), shape_rank);
+    const auto default_fmt = format::get_default_format(rank, is_weights, fmt_traits.group_num != 0);
     const size_t out_rank = default_fmt.dimension();
     const size_t n = std::min(out_rank, shape_rank);
 
@@ -300,8 +303,11 @@ tensor layout::get_tensor() const {
     OPENVINO_ASSERT(!use_upper_bound || has_upper_bound(), "[GPU] get_tensor() is called for dynamic shape without upper bound");
 
     const size_t shape_rank = size.size();
-    const auto rank = std::max(format.dimension(), shape_rank);
-    const auto default_fmt = format::get_default_format(rank, format::is_weights_format(format), format::is_grouped(format));
+    // One traits lookup instead of three (dimension(), is_weights_format(), is_grouped())
+    const auto& fmt_traits = format.traits();
+    const bool is_weights = format == format::custom || fmt_traits.internal_order.find_first_of("oi") != std::string::npos;
+    const auto rank = std::max(fmt_traits.order.size(), shape_rank);
+    const auto default_fmt = format::get_default_format(rank, is_weights, fmt_traits.group_num != 0);
     const size_t out_rank = default_fmt.dimension();
 
     // Read dimensions straight from `size`: no intermediate buffer, no limit on rank.

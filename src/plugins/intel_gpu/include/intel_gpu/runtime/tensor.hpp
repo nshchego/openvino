@@ -20,6 +20,7 @@
 #include <sstream>
 #include <vector>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <functional>
 
@@ -621,17 +622,38 @@ public:
         value_type* adjusted_coords = coords_buf;
 
         // Extend N-dimensional format with B blocked dimensions to (N+B) sizes
-        for (const auto& block : blocks) {
-            auto block_axis = block.first;
-            auto block_size = block.second;
-            auto external_axis = fmt.internal_to_external(block_axis);
-
+        // The divisor is passed as a callable so the common power-of-two block sizes get compile-time constants
+        // (shifts and masks instead of 64-bit div/idiv). Semantics are identical to the generic path.
+        const auto apply_block = [&](size_t external_axis, auto divisor) {
+            const int block_size = divisor();
             my_sizes[cnt] = block_size;
             my_sizes[external_axis] = ceil_div(my_sizes[external_axis], block_size);
 
             adjusted_coords[cnt] = adjusted_coords[external_axis] % block_size;
             adjusted_coords[external_axis] /= block_size;
             ++cnt;
+        };
+        struct runtime_divisor {
+            int v;
+            int operator()() const { return v; }
+        };
+        for (const auto& block : blocks) {
+            const auto block_axis = block.first;
+            const int block_size = block.second;
+            // Same as fmt.internal_to_external(block_axis), without the libc memchr call
+            const auto external_axis = details::find_channel(output_order, internal_order[block_axis]);
+            if (external_axis == std::string::npos) {
+                throw std::invalid_argument("Internal dimension index does not map to external index.");
+            }
+            switch (block_size) {
+            case 2:  apply_block(external_axis, std::integral_constant<int, 2>{}); break;
+            case 4:  apply_block(external_axis, std::integral_constant<int, 4>{}); break;
+            case 8:  apply_block(external_axis, std::integral_constant<int, 8>{}); break;
+            case 16: apply_block(external_axis, std::integral_constant<int, 16>{}); break;
+            case 32: apply_block(external_axis, std::integral_constant<int, 32>{}); break;
+            case 64: apply_block(external_axis, std::integral_constant<int, 64>{}); break;
+            default: apply_block(external_axis, runtime_divisor{block_size}); break;
+            }
         }
 
         if (fmt == cldnn::format::os_is_yx_isa8_osv8_isv4 &&  // TODO Fix offsets calculation for formats below
