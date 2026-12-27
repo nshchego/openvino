@@ -305,7 +305,9 @@ tensor layout::get_tensor() const {
     const bool is_weights = format == format::custom || fmt_traits.internal_order.find_first_of("oi") != std::string::npos;
     const auto rank = std::max(fmt_traits.order.size(), shape_rank);
     const auto default_fmt = format::get_default_format(rank, is_weights, fmt_traits.group_num != 0);
-    const size_t out_rank = default_fmt.dimension();
+    // get_default_format() never returns a custom format, so the inline static lookup is enough
+    // (same value as default_fmt.dimension(), without the out-of-line traits() call)
+    const size_t out_rank = format::traits(default_fmt.value).order.size();
 
     // Read dimensions straight from `size`: no intermediate buffer, no limit on rank.
     // Missing dims are padded with 1, extra trailing dims are dropped (the tensor only consumes out_rank values).
