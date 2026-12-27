@@ -299,9 +299,6 @@ ov::Shape layout::get_shape() const {
 }
 
 tensor layout::get_tensor() const {
-    const bool use_upper_bound = is_dynamic();
-    OPENVINO_ASSERT(!use_upper_bound || has_upper_bound(), "[GPU] get_tensor() is called for dynamic shape without upper bound");
-
     const size_t shape_rank = size.size();
     // One traits lookup instead of three (dimension(), is_weights_format(), is_grouped())
     const auto& fmt_traits = format.traits();
@@ -319,8 +316,18 @@ tensor layout::get_tensor() const {
             return 1;
         }
         const auto& d = dims[static_cast<std::ptrdiff_t>(i)];
-        return static_cast<tensor::value_type>(use_upper_bound ? d.get_max_length() : d.get_length());
+        // get_max_length() equals get_length() for static dims, gives the upper bound for bounded dynamic dims
+        // and is negative for unbounded ones. This replaces separate is_dynamic()/has_upper_bound() passes over the shape.
+        const auto v = d.get_max_length();
+        OPENVINO_ASSERT(v >= 0, "[GPU] get_tensor() is called for dynamic shape without upper bound");
+        return static_cast<tensor::value_type>(v);
     };
+    // Dims beyond out_rank are dropped, but keep the old strictness: an unbounded dynamic dim must still be rejected.
+    // Costs nothing when out_rank >= shape_rank.
+    for (size_t i = out_rank; i < shape_rank; ++i) {
+        OPENVINO_ASSERT(dims[static_cast<std::ptrdiff_t>(i)].get_max_length() >= 0,
+                        "[GPU] get_tensor() is called for dynamic shape without upper bound");
+    }
     return tensor(default_fmt, out_rank, get_dim);
 }
 
