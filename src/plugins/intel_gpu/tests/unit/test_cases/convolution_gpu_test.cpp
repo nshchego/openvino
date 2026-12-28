@@ -90,49 +90,98 @@ VVVF<OutputT> reference_convolve(VVVVF<InputT> &input, VVVVF<WeightsT> &filter,
     VVVF<OutputT> output(output_z, VVF<OutputT>(output_y, VF<OutputT>(output_x, 0)));
     size_t filter_begin = f_begin ? f_begin : 0;
     size_t filter_end = f_end ? f_end : filter.size();
+    const size_t fil_z = filter[0].size();
+    const size_t fil_y = filter[0][0].size();
+    const size_t fil_x = filter[0][0][0].size();
+    const size_t in_z = input[0].size();
+    const size_t in_y = input[0][0].size();
+    const size_t in_x = input[0][0][0].size();
+    const size_t out_nz = output_z - 2 * output_padding_z;
+    const size_t out_ny = output_y - 2 * output_padding_y;
+    const size_t out_nx = output_x - 2 * output_padding_x;
+    const AccT weights_zp_acc = static_cast<AccT>(weights_zp);
+
+    // Per-axis tap tables: for every output coordinate, the valid (input index, filter index) pairs in
+    // ascending filter order. This keeps the order of products identical to the straightforward loops
+    // while removing the bounds checks and index math from the inner loops.
+    struct tap_t {
+        size_t in;
+        size_t flt;
+    };
+    auto build_taps = [](size_t out_n, size_t fil_n, int dil, int stride, int pad, size_t in_n) {
+        std::vector<std::vector<tap_t>> taps(out_n);
+        for (size_t o = 0; o < out_n; ++o) {
+            taps[o].reserve(fil_n);
+            for (size_t fi = 0; fi < fil_n; ++fi) {
+                int i = -pad + static_cast<int>(fi) * dil + stride * static_cast<int>(o);
+                if (i >= 0 && static_cast<int>(in_n) > i) {
+                    taps[o].push_back({static_cast<size_t>(i), fi});
+                }
+            }
+        }
+        return taps;
+    };
+    const auto taps_z = build_taps(out_nz, fil_z, dilation_z, stride_z, input_padding_z, in_z);
+    const auto taps_y = build_taps(out_ny, fil_y, dilation_y, stride_y, input_padding_y, in_y);
+    const auto taps_x = build_taps(out_nx, fil_x, dilation_x, stride_x, input_padding_x, in_x);
+
+    // Flat copies converted to AccT once per feature, with zero points already subtracted
+    // (the same AccT subtraction that was done per tap before).
+    std::vector<AccT> in_flat(in_z * in_y * in_x);
+    std::vector<AccT> flt_flat(fil_z * fil_y * fil_x);
+    // Products are stored in a buffer and summed in a separate pass, as the original code did with its
+    // `values` vector, so multiply and Kahan update stay separate operations.
+    std::vector<AccT> prods(fil_z * fil_y * fil_x);
+
     for (size_t f = filter_begin; f < filter_end; ++f) {
-        for (size_t z = 0; z < (output_z - 2 * output_padding_z); ++z) {
-            for (size_t y = 0; y < (output_y - 2 * output_padding_y); ++y) {
-                for (size_t x = 0; x < (output_x - 2 * output_padding_x); ++x) {
-                    VF<AccT> values;
-                    values.reserve(filter[0].size() * filter[0][0].size() * filter[0][0][0].size());
-                    for (size_t zf = 0; zf < filter[0].size(); ++zf) {
-                        int zi = -input_padding_z + (int)zf * dilation_z + stride_z * (int)z;
-                        bool zi_inside = zi >= 0 && (int)input[0].size() > zi;
-                        if (!zi_inside) continue;
-                        for (size_t yf = 0; yf < filter[0][0].size(); ++yf) {
-                            int yi = -input_padding_y + (int)yf * dilation_y + stride_y * (int)y;
-                            bool yi_inside = yi >= 0 && (int)input[0][0].size() > yi;
-                            if (!yi_inside) continue;
-                            for (size_t xf = 0; xf < filter[0][0][0].size(); ++xf) {
-                                int xi = -input_padding_x + (int)xf * dilation_x + stride_x * (int)x;
-                                bool xi_inside = xi >= 0 && (int)input[0][0][0].size() > xi;
-                                if (!xi_inside) continue;
-
-                                auto input_val = static_cast<AccT>(input[f][zi][yi][xi]);
-
-                                if (asymm_data) {
-                                    input_val = input_val - static_cast<AccT>(data_zp[f]);
-                                }
-
-                                AccT weights_val;
-                                if (!depthwise && !grouped) {
-                                    weights_val = static_cast<AccT>(filter[f][zf][yf][xf]);
-                                } else if (grouped) {
-                                    weights_val = static_cast<AccT>(filter[f - filter_begin][zf][yf][xf]);
-                                } else {
-                                    weights_val = static_cast<AccT>(filter[0][zf][yf][xf]);
-                                }
-
-                                if (asymm_weights) {
-                                    weights_val = weights_val - static_cast<AccT>(weights_zp);
-                                }
-
-                                values.push_back(input_val * weights_val);
+        const auto& in_f = input[f];
+        const auto& flt = (!depthwise && !grouped) ? filter[f] : (grouped ? filter[f - filter_begin] : filter[0]);
+        const AccT data_zp_acc = asymm_data ? static_cast<AccT>(data_zp[f]) : static_cast<AccT>(0);
+        for (size_t iz = 0, k = 0; iz < in_z; ++iz) {
+            for (size_t iy = 0; iy < in_y; ++iy) {
+                for (size_t ix = 0; ix < in_x; ++ix, ++k) {
+                    AccT v = static_cast<AccT>(in_f[iz][iy][ix]);
+                    if (asymm_data) {
+                        v = v - data_zp_acc;
+                    }
+                    in_flat[k] = v;
+                }
+            }
+        }
+        for (size_t zf = 0, k = 0; zf < fil_z; ++zf) {
+            for (size_t yf = 0; yf < fil_y; ++yf) {
+                for (size_t xf = 0; xf < fil_x; ++xf, ++k) {
+                    AccT w = static_cast<AccT>(flt[zf][yf][xf]);
+                    if (asymm_weights) {
+                        w = w - weights_zp_acc;
+                    }
+                    flt_flat[k] = w;
+                }
+            }
+        }
+        for (size_t z = 0; z < out_nz; ++z) {
+            for (size_t y = 0; y < out_ny; ++y) {
+                for (size_t x = 0; x < out_nx; ++x) {
+                    size_t n = 0;
+                    for (const auto& tz : taps_z[z]) {
+                        for (const auto& ty : taps_y[y]) {
+                            const AccT* in_p = &in_flat[(tz.in * in_y + ty.in) * in_x];
+                            const AccT* w_p = &flt_flat[(tz.flt * fil_y + ty.flt) * fil_x];
+                            for (const auto& tx : taps_x[x]) {
+                                prods[n++] = in_p[tx.in] * w_p[tx.flt];
                             }
                         }
                     }
-                    output[z + output_padding_z][y + output_padding_y][x + output_padding_x] += static_cast<OutputT>(kahan_summation<AccT>(values));
+                    // Kahan summation, identical to kahan_summation().
+                    AccT sum = 0;
+                    AccT c = 0;
+                    for (size_t i = 0; i < n; ++i) {
+                        AccT yk = prods[i] - c;
+                        AccT t = sum + yk;
+                        c = (t - sum) - yk;
+                        sum = t;
+                    }
+                    output[z + output_padding_z][y + output_padding_y][x + output_padding_x] += static_cast<OutputT>(sum);
                 }
             }
         }
