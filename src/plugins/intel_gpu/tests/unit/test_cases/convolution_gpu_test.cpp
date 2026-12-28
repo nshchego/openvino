@@ -203,22 +203,17 @@ VVF<OutputT> reference_convolve(VVVF<InputT> &input, VVVF<WeightsT> &filter, int
         int output_padding_x = 0, size_t f_begin = 0, size_t f_end = 0, bool depthwise = false, bool grouped = false,
         const VF<InputT>& data_zp = {}, const WeightsT& weights_zp = 0)
 {
-    VVVVF<InputT> input_extended(input.size(), VVVF<InputT>(1, VVF<InputT>(input[0].size(), VF<InputT>(input[0][0].size(), 0))));
+    // Add a singleton z dimension. Rows are copied as whole vectors.
+    VVVVF<InputT> input_extended(input.size());
     for (size_t fi = 0; fi < input.size(); fi++) {
-        for (size_t yi = 0; yi < input[0].size(); yi++) {
-            for (size_t xi = 0; xi < input[0][0].size(); xi++) {
-                input_extended[fi][0][yi][xi] = input[fi][yi][xi];
-            }
-        }
+        input_extended[fi].resize(1);
+        input_extended[fi][0] = input[fi];
     }
 
-    VVVVF<WeightsT> filter_extended(filter.size(), VVVF<WeightsT>(1, VVF<WeightsT>(filter[0].size(), VF<WeightsT>(filter[0][0].size(), 0))));
+    VVVVF<WeightsT> filter_extended(filter.size());
     for (size_t fi = 0; fi < filter.size(); fi++) {
-        for (size_t yi = 0; yi < filter[0].size(); yi++) {
-            for (size_t xi = 0; xi < filter[0][0].size(); xi++) {
-                filter_extended[fi][0][yi][xi] = filter[fi][yi][xi];
-            }
-        }
+        filter_extended[fi].resize(1);
+        filter_extended[fi][0] = filter[fi];
     }
 
     VVVF<OutputT> output = reference_convolve<InputT, OutputT, WeightsT, AccT>(input_extended, filter_extended,
@@ -230,13 +225,8 @@ VVF<OutputT> reference_convolve(VVVF<InputT> &input, VVVF<WeightsT> &filter, int
         f_begin, f_end, depthwise, grouped,
         data_zp, weights_zp);
 
-    VVF<OutputT> output_shrinked(output[0].size(), VF<OutputT>(output[0][0].size(), 0));
-
-    for (size_t yi = 0; yi < output[0].size(); yi++) {
-        for (size_t xi = 0; xi < output[0][0].size(); xi++) {
-            output_shrinked[yi][xi] = output[0][yi][xi];
-        }
-    }
+    // output[0] already has the 2D result type, so move it out.
+    VVF<OutputT> output_shrinked = std::move(output[0]);
 
     return output_shrinked;
 }
