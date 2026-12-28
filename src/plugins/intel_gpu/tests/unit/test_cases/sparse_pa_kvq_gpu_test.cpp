@@ -592,6 +592,7 @@ std::vector<float> reference_attention(const case_data& c, KRow&& k_row, VRow&& 
     std::vector<size_t> tokens;
     std::vector<double> logits;
     std::vector<double> acc(d.Dv);
+    std::vector<float> kcache, vcache;
     size_t t = 0;
     for (size_t s = 0; s < c.seqs.size(); s++) {
         for (size_t i = 0; i < c.seqs[s].q_len; i++, t++) {
@@ -611,11 +612,25 @@ std::vector<float> reference_attention(const case_data& c, KRow&& k_row, VRow&& 
                 continue;  // nothing to attend to: output stays zero
             }
             logits.resize(n_tokens);
+            // K/V rows depend only on (seq, pos, kv head), not on the query head. Fetch (dequantize) them
+            // once per kv head and reuse them for all `group` query heads that share it.
+            size_t cached_kv = static_cast<size_t>(-1);
+            kcache.resize(n_tokens * d.Dh);
+            vcache.resize(n_tokens * d.Dv);
             for (size_t h = 0; h < d.Hq; h++) {
                 const size_t kv = h / group;
+                if (kv != cached_kv) {
+                    for (size_t n = 0; n < n_tokens; n++) {
+                        const auto krow = k_row(s, tokens[n], kv);
+                        std::copy(krow.begin(), krow.begin() + d.Dh, kcache.begin() + n * d.Dh);
+                        const auto vrow = v_row(s, tokens[n], kv);
+                        std::copy(vrow.begin(), vrow.begin() + d.Dv, vcache.begin() + n * d.Dv);
+                    }
+                    cached_kv = kv;
+                }
                 const float* q = &c.query[(t * d.Hq + h) * d.Dh];
                 for (size_t n = 0; n < n_tokens; n++) {
-                    const auto krow = k_row(s, tokens[n], kv);
+                    const float* krow = &kcache[n * d.Dh];
                     double dot = 0.0;
                     for (size_t j = 0; j < d.Dh; j++) {
                         dot += static_cast<double>(q[j]) * krow[j];
@@ -630,7 +645,7 @@ std::vector<float> reference_attention(const case_data& c, KRow&& k_row, VRow&& 
                 }
                 std::fill(acc.begin(), acc.end(), 0.0);
                 for (size_t n = 0; n < n_tokens; n++) {
-                    const auto vrow = v_row(s, tokens[n], kv);
+                    const float* vrow = &vcache[n * d.Dv];
                     const double w = logits[n];
                     for (size_t j = 0; j < d.Dv; j++) {
                         acc[j] += w * vrow[j];
