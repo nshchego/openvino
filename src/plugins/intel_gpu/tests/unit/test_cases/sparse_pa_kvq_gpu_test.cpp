@@ -166,17 +166,38 @@ struct quant_pages {
 
     std::vector<float> read_row(size_t p, size_t h, size_t tok) const {
         std::vector<float> out(D);
+        const uint8_t* row = &bytes[base(p, h) + tok * lay.row_bytes];
+        const bool is8 = q.bits == 8;
+        auto get_code = [&](size_t c) -> uint8_t {
+            if (is8) {
+                return row[c];
+            }
+            const uint8_t b = row[c / 2];
+            return (c % 2 == 0) ? (b & 0xF) : (b >> 4);
+        };
         if (q.mode == Mode::BY_TOKEN) {
             float s = 0, z = 0;
             get_params_token(p, h, tok, s, z);
-            for (size_t c = 0; c < D; c++) {
-                out[c] = dequant_one(code(p, h, tok, c), z, s);
+            const size_t num_codes = is8 ? 256 : 16;
+            if (D > num_codes) {
+                // f16r(code - zp) depends only on the code: compute it once per code (same calls, same values).
+                float shifted[256];
+                for (size_t k = 0; k < num_codes; k++) {
+                    shifted[k] = f16r(static_cast<float>(static_cast<uint8_t>(k)) - z);
+                }
+                for (size_t c = 0; c < D; c++) {
+                    out[c] = f16r(shifted[get_code(c)] * s);
+                }
+            } else {
+                for (size_t c = 0; c < D; c++) {
+                    out[c] = dequant_one(get_code(c), z, s);
+                }
             }
         } else {
             std::vector<float> s, z;
             get_params_channel(p, h, tok, s, z);
             for (size_t c = 0; c < D; c++) {
-                out[c] = dequant_one(code(p, h, tok, c), z[c], s[c]);
+                out[c] = dequant_one(get_code(c), z[c], s[c]);
             }
         }
         return out;
