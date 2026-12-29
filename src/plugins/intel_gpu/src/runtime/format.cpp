@@ -232,9 +232,20 @@ std::atomic<const format_traits*> format_traits_base{nullptr};
 
 static std::atomic<const format_traits_table*> format_traits_table_ptr{nullptr};
 
+#if defined(_MSC_VER) && !defined(__clang__)
+#    define GPU_FMT_NOINLINE __declspec(noinline)
+#    define GPU_FMT_COLD
+#elif defined(__GNUC__) || defined(__clang__)
+#    define GPU_FMT_NOINLINE __attribute__((noinline))
+#    define GPU_FMT_COLD     __attribute__((cold))
+#else
+#    define GPU_FMT_NOINLINE
+#    define GPU_FMT_COLD
+#endif
+
 // Cold path: builds the table once (thread-safe function-local static) and publishes the pointer.
 // Kept out of line so that the hot accessor below has no stack frame, stack protector or guard handling.
-[[gnu::noinline]] static const format_traits_table& init_format_traits_table() {
+GPU_FMT_NOINLINE static const format_traits_table& init_format_traits_table() {
     static const format_traits_table table = build_format_traits_table();
     format_traits_table_ptr.store(&table, std::memory_order_release);
     detail::format_traits_base.store(table.data(), std::memory_order_release);
@@ -248,7 +259,7 @@ static inline const format_traits_table& get_format_traits_table() {
     return init_format_traits_table();
 }
 
-[[noreturn, gnu::noinline, gnu::cold]] static void throw_invalid_format_value(int32_t value) {
+[[noreturn]] GPU_FMT_NOINLINE GPU_FMT_COLD static void throw_invalid_format_value(int32_t value) {
     OPENVINO_THROW("[GPU] Format description is missing in fmt traits for format value ", value);
 }
 
