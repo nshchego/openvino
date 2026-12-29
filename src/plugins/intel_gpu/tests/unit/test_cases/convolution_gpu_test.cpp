@@ -25,6 +25,7 @@
 #include <type_traits>
 #include <fstream>
 #include <tuple>
+#include <stdexcept>
 
 #include "convolution_inst.h"
 #include "primitive_inst_test_helper.h"
@@ -66,6 +67,25 @@ template <>
 struct convolution_accumulator<uint8_t> {
     using type = int;
 };
+
+// Offsets of a whole x-row of a layout. For these formats the offset is linear in x, so the real
+// layout::get_linear_offset is called at x=0, 1, nx/2 and nx-1 only; the rest is computed from the stride.
+// The sampled points are cross-checked, so a non-linear format fails loudly instead of reading a wrong element.
+inline void x_row_offsets(const cldnn::layout& lay, size_t b, size_t f, size_t y, size_t nx, std::vector<size_t>& out) {
+    out.resize(nx);
+    auto at = [&](size_t x) {
+        return lay.get_linear_offset(tensor(batch(b), feature(f), spatial(x, y, 0, 0)));
+    };
+    if (nx <= 4) {
+        for (size_t x = 0; x < nx; ++x) out[x] = at(x);
+        return;
+    }
+    const size_t base = at(0);
+    const size_t stride = at(1) - base;
+    for (size_t x = 0; x < nx; ++x) out[x] = base + stride * x;
+    if (at(nx / 2) != out[nx / 2] || at(nx - 1) != out[nx - 1])
+        throw std::runtime_error("Offset is not linear in x");
+}
 
 template<typename InputT, typename OutputT = InputT, typename WeightsT = InputT,  typename AccT = typename convolution_accumulator<InputT>::type>
 VVVF<OutputT> reference_convolve(VVVVF<InputT> &input, VVVVF<WeightsT> &filter,
@@ -9163,14 +9183,14 @@ public:
         auto input_lay = layout(input_type(), format::bfyx, input_size(), padding_size());
         auto input_mem = engine.allocate_memory(input_lay);
         std::vector<InputT> input_flat(input_lay.get_linear_size(), static_cast<InputT>(0));
+        std::vector<size_t> row_offs;
         for (size_t bi = 0; bi < batch_num(); ++bi)
             for (size_t fi = 0; fi < input_features(); ++fi)
-                for (size_t yi = 0; yi < input_y(); ++yi)
-                    for (size_t xi = 0; xi < input_x(); ++xi) {
-                        tensor coords = tensor(batch(bi), feature(fi), spatial(xi, yi, 0, 0));
-                        size_t offset = input_lay.get_linear_offset(coords);
-                        input_flat[offset] = _input[bi][fi][yi][xi];
-                    }
+                for (size_t yi = 0; yi < input_y(); ++yi) {
+                    x_row_offsets(input_lay, bi, fi, yi, input_x(), row_offs);
+                    for (size_t xi = 0; xi < input_x(); ++xi)
+                        input_flat[row_offs[xi]] = _input[bi][fi][yi][xi];
+                }
         set_values(input_mem, input_flat);
 
         net.set_input_data("input", input_mem);
@@ -9200,10 +9220,10 @@ public:
 
         for (size_t bi = 0; bi < batch_num(); ++bi)
             for (size_t fi = 0; fi < output_features(); ++fi)
-                for (size_t yi = 0; yi < expected[0][0].size(); ++yi)
+                for (size_t yi = 0; yi < expected[0][0].size(); ++yi) {
+                    x_row_offsets(out_lay, bi, fi, yi, expected[0][0][0].size(), row_offs);
                     for (size_t xi = 0; xi < expected[0][0][0].size(); ++xi) {
-                        tensor coords = tensor(batch(bi), feature(fi), spatial(xi, yi, 0, 0));
-                        size_t offset = out_lay.get_linear_offset(coords);
+                        size_t offset = row_offs[xi];
                         if (is_output_fp) {
                             // Use relative tolerance for large values where absolute 1e-5 is too tight.
                             // IMAD kernels may reorder f32 accumulation, causing magnitude-proportional diffs.
@@ -9218,6 +9238,7 @@ public:
                                 << description.str();
                         }
                     }
+                }
     }
 
     void set_input(format::type fmt, VVVVF<InputT> input) {
@@ -9645,14 +9666,14 @@ public:
         auto input_lay = layout(this->input_type(), format::b_fs_yx_fsv4,  this->input_size(), this->padding_size());
         auto input_mem = engine.allocate_memory(input_lay);
         std::vector<InputT> input_flat(input_lay.get_linear_size(), static_cast<InputT>(0));
+        std::vector<size_t> row_offs;
         for (size_t bi = 0; bi < this->batch_num(); ++bi)
             for (size_t fi = 0; fi < this->input_features(); ++fi)
-                for (size_t yi = 0; yi < this->input_y(); ++yi)
-                    for (size_t xi = 0; xi < this->input_x(); ++xi) {
-                        tensor coords = tensor(batch(bi), feature(fi), spatial(xi, yi, 0, 0));
-                        size_t offset = input_lay.get_linear_offset(coords);
-                        input_flat[offset] = this->_input[bi][fi][yi][xi];
-                    }
+                for (size_t yi = 0; yi < this->input_y(); ++yi) {
+                    x_row_offsets(input_lay, bi, fi, yi, this->input_x(), row_offs);
+                    for (size_t xi = 0; xi < this->input_x(); ++xi)
+                        input_flat[row_offs[xi]] = this->_input[bi][fi][yi][xi];
+                }
         set_values(input_mem, input_flat);
 
         net.set_input_data("input", input_mem);
@@ -9682,10 +9703,10 @@ public:
 
         for (size_t bi = 0; bi < this->batch_num(); ++bi)
             for (size_t fi = 0; fi < this->output_features(); ++fi)
-                for (size_t yi = 0; yi < expected[0][0].size(); ++yi)
+                for (size_t yi = 0; yi < expected[0][0].size(); ++yi) {
+                    x_row_offsets(out_lay, bi, fi, yi, expected[0][0][0].size(), row_offs);
                     for (size_t xi = 0; xi < expected[0][0][0].size(); ++xi) {
-                        tensor coords = tensor(batch(bi), feature(fi), spatial(xi, yi, 0, 0));
-                        size_t offset = out_lay.get_linear_offset(coords);
+                        size_t offset = row_offs[xi];
                         if (is_output_fp) {
                             ASSERT_NEAR(out_ptr[offset], expected[bi][fi][yi][xi], 1e-5f)
                                 << "at b= " << bi << ", f= " << fi << ", y= " << yi << ", x= " << xi << std::endl
@@ -9696,6 +9717,7 @@ public:
                                 << description.str();
                         }
                     }
+                }
     }
 };
 
